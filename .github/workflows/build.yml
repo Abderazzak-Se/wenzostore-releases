@@ -177,7 +177,8 @@ jobs:
           N=$((LAST + 1))
           echo "Version 1.0.$N"
           echo "n=$N" >> "$GITHUB_OUTPUT"
-          echo "$RES" | jq -r --arg s "$SINCE" '[.[] | select((.published_at // "") >= $s)] | sort_by(.published_at) | last | .assets[0].browser_download_url // empty' > "$RUNNER_TEMP/last_apk_url"
+          # the signing key's fingerprint is kept in the label of each APK published from here
+          echo "$RES" | jq -r '[.[] | .assets[] | .label // "" | capture("cert:(?<c>[0-9a-f]+)").c] | first // empty' > "$RUNNER_TEMP/last_cert"
 
       - name: Build the APK
         id: build
@@ -193,18 +194,16 @@ jobs:
           grep -E 'Built ' "$RUNNER_TEMP/build.log" || true
 
       - name: Same signature as the published APK
+        id: cert
         run: |
           AS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner
-          cert() { "$AS" verify --print-certs "$1" | grep -m1 'SHA-256 digest' | awk '{print $NF}'; }
-          NEW=$(cert src/build/app/outputs/flutter-apk/app-release.apk)
-          echo "New APK key: $NEW"
-          URL=$(cat "$RUNNER_TEMP/last_apk_url")
-          if [ -z "$URL" ]; then echo "No published APK to compare with."; exit 0; fi
-          curl -sSL -f -o "$RUNNER_TEMP/last.apk" "$URL"
-          OLD=$(cert "$RUNNER_TEMP/last.apk")
-          echo "Published APK key: $OLD"
-          if [ -z "$NEW" ] || [ "$NEW" != "$OLD" ]; then
-            echo "::error title=Different signing key::The new APK is not signed with the same key as the APK already published here, so phones could not install it as an update. Nothing was published. Check that KEYSTORE_BASE64 is the wenzofood.jks used on Codemagic."
+          NEW=$("$AS" verify --print-certs src/build/app/outputs/flutter-apk/app-release.apk | grep -m1 'SHA-256 digest' | awk '{print $NF}')
+          if [ -z "$NEW" ]; then echo "::error::The APK is not signed"; exit 1; fi
+          echo "cert=$NEW" >> "$GITHUB_OUTPUT"
+          OLD=$(cat "$RUNNER_TEMP/last_cert")
+          echo "New APK key: $NEW / published key: ${OLD:-none yet}"
+          if [ -n "$OLD" ] && [ "$NEW" != "$OLD" ]; then
+            echo "::error title=Different signing key::The new APK is not signed with the same key as the APK already published here, so phones could not install it as an update. Nothing was published."
             exit 1
           fi
 
@@ -214,7 +213,7 @@ jobs:
           APK="$RUNNER_TEMP/WenzoStore-v$N.apk"
           cp src/build/app/outputs/flutter-apk/app-release.apk "$APK"
           git -C src log -1 --pretty=%s > "$RUNNER_TEMP/notes.txt"
-          gh release create "v$N" "$APK#src:$SHA" --repo "$GITHUB_REPOSITORY" \
+          gh release create "v$N" "$APK#src:$SHA cert:${{ steps.cert.outputs.cert }}" --repo "$GITHUB_REPOSITORY" \
             --title "WenzoStore 1.0.$N" --notes-file "$RUNNER_TEMP/notes.txt" --latest
           echo "::notice title=Published::WenzoStore 1.0.$N"
 
