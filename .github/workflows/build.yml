@@ -1,6 +1,6 @@
 # Builds the WenzoStore APK from the private repo Abderazzak-Se/WenzoStore and publishes it here as a
 # release, so the in-app update offers it. It runs in this public repo because GitHub Actions is
-# free for public repos. It looks every 10 minutes for new code on WenzoStore main (GitHub may run
+# free for public repos. It looks every 10 minutes for new code on WenzoStore (branch main) (GitHub may run
 # the check a bit later), and can also be started by hand: Actions > Build WenzoStore > Run workflow.
 #
 # Repository secrets of THIS repo (Settings > Secrets and variables > Actions):
@@ -13,6 +13,10 @@
 name: Build WenzoStore
 
 on:
+  # a change to this file starts it right away too
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build.yml']
   schedule:
     - cron: '*/10 * * * *'
   workflow_dispatch:
@@ -31,6 +35,7 @@ permissions:
 
 env:
   SRC_REPO: Abderazzak-Se/WenzoStore
+  SRC_BRANCH: main
   SINCE: '2026-01-01T00:00:00Z'
 
 jobs:
@@ -40,7 +45,7 @@ jobs:
       sha: ${{ steps.src.outputs.sha }}
       go: ${{ steps.decide.outputs.go }}
     steps:
-      - name: Newest code on WenzoStore main
+      - name: Newest code on WenzoStore
         id: src
         env:
           SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
@@ -51,8 +56,8 @@ jobs:
             echo "sha=" >> "$GITHUB_OUTPUT"; exit 0
           fi
           SHA=$(curl -sS -f -H "Authorization: Bearer $SOURCE_TOKEN" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$SRC_REPO/commits/main" | jq -r .sha)
-          echo "main is $SHA"
+            "https://api.github.com/repos/$SRC_REPO/commits/$SRC_BRANCH" | jq -r .sha)
+          echo "$SRC_BRANCH is $SHA"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
       - name: Already tried?
         if: steps.src.outputs.sha != ''
