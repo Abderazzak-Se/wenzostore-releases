@@ -1,0 +1,213 @@
+# Builds the WenzoStore APK from the private repo Abderazzak-Se/WenzoStore and publishes it here as a
+# release, so the in-app update offers it. It runs in this public repo because GitHub Actions is
+# free for public repos. It looks every 10 minutes for new code on WenzoStore main (GitHub may run
+# the check a bit later), and can also be started by hand: Actions > Build WenzoStore > Run workflow.
+#
+# Repository secrets of THIS repo (Settings > Secrets and variables > Actions):
+#   KEYSTORE_BASE64   the file wenzofood.jks written as base64 text (the same key used on Codemagic)
+#   KEYSTORE_PASSWORD the password chosen when the key was made
+#   SOURCE_TOKEN      a GitHub token that can READ the code of WenzoStore (Contents: Read-only)
+# Optional: KEY_ALIAS (default wenzofood), KEY_PASSWORD (default = KEYSTORE_PASSWORD).
+# Nothing from the app's code is uploaded here except the signed APK.
+
+name: Build WenzoStore
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build even if this code was already built or failed (yes/no)'
+        default: 'no'
+
+# one build at a time; a new check waits instead of stopping a build halfway
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  SRC_REPO: Abderazzak-Se/WenzoStore
+  SINCE: '2026-01-01T00:00:00Z'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.src.outputs.sha }}
+      go: ${{ steps.decide.outputs.go }}
+    steps:
+      - name: Newest code on WenzoStore main
+        id: src
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          HAS_KEY: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.KEYSTORE_PASSWORD != '' }}
+        run: |
+          if [ -z "$SOURCE_TOKEN" ] || [ "$HAS_KEY" != "true" ]; then
+            echo "::warning title=Secrets missing::Add SOURCE_TOKEN, KEYSTORE_BASE64 and KEYSTORE_PASSWORD in this repo's secrets. Nothing is built until then."
+            echo "sha=" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          SHA=$(curl -sS -f -H "Authorization: Bearer $SOURCE_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$SRC_REPO/commits/main" | jq -r .sha)
+          echo "main is $SHA"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+      - name: Already tried?
+        if: steps.src.outputs.sha != ''
+        id: tried
+        uses: actions/cache/restore@v4
+        with:
+          path: .tried
+          key: tried-${{ steps.src.outputs.sha }}
+          lookup-only: true
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.src.outputs.sha }}
+          HIT: ${{ steps.tried.outputs.cache-hit }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          if [ -z "$SHA" ]; then echo "go=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          LABELS=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" --jq '[.[].assets[].label // ""] | join(" ")')
+          if [ "$FORCE" = "yes" ]; then GO=true
+          elif echo "$LABELS" | grep -q "src:$SHA"; then echo "This code is already published."; GO=false
+          elif [ "$HIT" = "true" ]; then echo "This code was already tried (and failed). Run by hand with force=yes to try again."; GO=false
+          else GO=true; fi
+          echo "go=$GO" >> "$GITHUB_OUTPUT"
+
+  apk:
+    needs: check
+    if: needs.check.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SHA: ${{ needs.check.outputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      # public build values (Supabase URL + publishable key, Mapbox pk. token) come from the
+      # file build.env in the app's own private repo
+      - name: Build values
+        run: |
+          if [ ! -f src/build.env ]; then echo "::error::build.env missing in $SRC_REPO"; exit 1; fi
+          grep -E '^(MAPBOX_TOKEN|SUPABASE_URL|SUPABASE_KEY)=' src/build.env >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # same Flutter version as on Codemagic, so the app looks and moves exactly the same
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+
+      - name: Signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS_IN: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD_IN: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error title=No signing key::Add KEYSTORE_BASE64 and KEYSTORE_PASSWORD in this repo's secrets."; exit 1
+          fi
+          KS="$RUNNER_TEMP/upload.jks"
+          # accepts plain base64 or a certutil file (BEGIN/END lines), with spaces or new lines
+          printf '%s' "$KEYSTORE_BASE64" | grep -v -- '-----' | tr -d ' \r\n\t' | base64 -d > "$KS" 2>/dev/null || true
+          ALIAS="${KEY_ALIAS_IN:-wenzofood}"
+          KPASS="${KEY_PASSWORD_IN:-$KEYSTORE_PASSWORD}"
+          if ! keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" -alias "$ALIAS" > /dev/null 2>&1; then
+            echo "::error title=Signing key not readable::KEYSTORE_BASE64 is not a valid wenzofood.jks, or KEYSTORE_PASSWORD is wrong, or the key name is not $ALIAS. Nothing was published."
+            exit 1
+          fi
+          echo "::add-mask::$KPASS"
+          {
+            echo "CM_KEYSTORE_PATH=$KS"
+            echo "CM_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "CM_KEY_ALIAS=$ALIAS"
+            echo "CM_KEY_PASSWORD=$KPASS"
+          } >> "$GITHUB_ENV"
+
+      - name: Get packages
+        working-directory: src
+        run: flutter pub get
+
+      - name: Check the code
+        id: analyze
+        working-directory: src
+        run: flutter analyze --no-fatal-infos
+
+      - name: Tests
+        id: tests
+        working-directory: src
+        run: flutter test
+
+      - name: Pick the version number
+        id: ver
+        run: |
+          # the numbers follow the releases here (newest + 1); a failed build skips no number
+          RES=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          if ! echo "$RES" | jq -e 'type == "array"' > /dev/null; then echo "::error::Could not read the releases"; exit 1; fi
+          LAST=$(echo "$RES" | jq --arg s "$SINCE" '[.[] | select((.published_at // "") >= $s) | .tag_name | (capture("(?<n>[0-9]+)$").n // "0") | tonumber] | max // 0')
+          N=$((LAST + 1))
+          echo "Version 1.0.$N"
+          echo "n=$N" >> "$GITHUB_OUTPUT"
+          echo "$RES" | jq -r --arg s "$SINCE" '[.[] | select((.published_at // "") >= $s)] | sort_by(.published_at) | last | .assets[0].browser_download_url // empty' > "$RUNNER_TEMP/last_apk_url"
+
+      - name: Build the APK
+        id: build
+        working-directory: src
+        run: |
+          N=${{ steps.ver.outputs.n }}
+          flutter build apk --release --build-name=1.0.$N --build-number=$N \
+            --dart-define=MAPBOX_TOKEN="$MAPBOX_TOKEN" --dart-define=SUPABASE_URL="$SUPABASE_URL" --dart-define=SUPABASE_KEY="$SUPABASE_KEY"
+
+      - name: Same signature as the published APK
+        run: |
+          AS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner
+          cert() { "$AS" verify --print-certs "$1" | grep -m1 'SHA-256 digest' | awk '{print $NF}'; }
+          NEW=$(cert src/build/app/outputs/flutter-apk/app-release.apk)
+          echo "New APK key: $NEW"
+          URL=$(cat "$RUNNER_TEMP/last_apk_url")
+          if [ -z "$URL" ]; then echo "No published APK to compare with."; exit 0; fi
+          curl -sSL -f -o "$RUNNER_TEMP/last.apk" "$URL"
+          OLD=$(cert "$RUNNER_TEMP/last.apk")
+          echo "Published APK key: $OLD"
+          if [ -z "$NEW" ] || [ "$NEW" != "$OLD" ]; then
+            echo "::error title=Different signing key::The new APK is not signed with the same key as the APK already published here, so phones could not install it as an update. Nothing was published. Check that KEYSTORE_BASE64 is the wenzofood.jks used on Codemagic."
+            exit 1
+          fi
+
+      - name: Publish the APK for the in-app update
+        run: |
+          N=${{ steps.ver.outputs.n }}
+          APK="$RUNNER_TEMP/WenzoStore-v$N.apk"
+          cp src/build/app/outputs/flutter-apk/app-release.apk "$APK"
+          git -C src log -1 --pretty=%s > "$RUNNER_TEMP/notes.txt"
+          gh release create "v$N" "$APK#src:$SHA" --repo "$GITHUB_REPOSITORY" \
+            --title "WenzoStore 1.0.$N" --notes-file "$RUNNER_TEMP/notes.txt" --latest
+          echo "::notice title=Published::WenzoStore 1.0.$N"
+
+      # when the code itself fails (check, tests or build), don't try the same code again every
+      # 10 minutes; the next push, or Run workflow with force=yes, tries again
+      - name: Remember that this code failed
+        if: failure() && (steps.analyze.outcome == 'failure' || steps.tests.outcome == 'failure' || steps.build.outcome == 'failure')
+        run: mkdir -p .tried && echo "$SHA" > .tried/sha
+      - if: failure() && (steps.analyze.outcome == 'failure' || steps.tests.outcome == 'failure' || steps.build.outcome == 'failure')
+        uses: actions/cache/save@v4
+        with:
+          path: .tried
+          key: tried-${{ needs.check.outputs.sha }}
