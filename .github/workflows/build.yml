@@ -143,17 +143,29 @@ jobs:
 
       - name: Get packages
         working-directory: src
-        run: flutter pub get
+        run: flutter pub get > "$RUNNER_TEMP/pub.log" 2>&1 || { grep -iE 'error|because' "$RUNNER_TEMP/pub.log" | head -10 | sed 's/^/::error::/'; exit 1; }
 
       - name: Check the code
         id: analyze
         working-directory: src
-        run: flutter analyze --no-fatal-infos
+        # this repo is public: the full output stays hidden (it can quote the app's code); only
+        # the error lines (file, line and message) are shown
+        run: |
+          if ! flutter analyze --no-fatal-infos > "$RUNNER_TEMP/analyze.log" 2>&1; then
+            grep -E ' error ' "$RUNNER_TEMP/analyze.log" | head -20 | sed 's/^/::error::/'
+            echo "::error title=Check failed::flutter analyze found problems"; exit 1
+          fi
+          tail -1 "$RUNNER_TEMP/analyze.log"
 
       - name: Tests
         id: tests
         working-directory: src
-        run: flutter test
+        run: |
+          if ! flutter test --reporter expanded > "$RUNNER_TEMP/test.log" 2>&1; then
+            grep -E '\[E\]' "$RUNNER_TEMP/test.log" | head -20 | sed 's/^/::error::/'
+            echo "::error title=Tests failed::some tests failed"; exit 1
+          fi
+          tail -1 "$RUNNER_TEMP/test.log"
 
       - name: Pick the version number
         id: ver
@@ -172,8 +184,13 @@ jobs:
         working-directory: src
         run: |
           N=${{ steps.ver.outputs.n }}
-          flutter build apk --release --build-name=1.0.$N --build-number=$N \
-            --dart-define=MAPBOX_TOKEN="$MAPBOX_TOKEN" --dart-define=SUPABASE_URL="$SUPABASE_URL" --dart-define=SUPABASE_KEY="$SUPABASE_KEY"
+          if ! flutter build apk --release --build-name=1.0.$N --build-number=$N \
+            --dart-define=MAPBOX_TOKEN="$MAPBOX_TOKEN" --dart-define=SUPABASE_URL="$SUPABASE_URL" --dart-define=SUPABASE_KEY="$SUPABASE_KEY" \
+            > "$RUNNER_TEMP/build.log" 2>&1; then
+            grep -E 'Error:|FAILURE|What went wrong' "$RUNNER_TEMP/build.log" | head -20 | sed 's/^/::error::/'
+            echo "::error title=Build failed::the APK could not be built"; exit 1
+          fi
+          grep -E 'Built ' "$RUNNER_TEMP/build.log" || true
 
       - name: Same signature as the published APK
         run: |
