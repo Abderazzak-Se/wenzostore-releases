@@ -193,7 +193,7 @@ jobs:
           if ! flutter build apk --release --build-name=1.0.$N --build-number=$N \
             --dart-define=MAPBOX_TOKEN="$MAPBOX_TOKEN" --dart-define=SUPABASE_URL="$SUPABASE_URL" --dart-define=SUPABASE_KEY="$SUPABASE_KEY" \
             > "$RUNNER_TEMP/build.log" 2>&1; then
-            grep -E 'Error:|FAILURE|What went wrong' "$RUNNER_TEMP/build.log" | head -20 | sed 's/^/::error::/'
+            grep -E -A2 'Error:|FAILURE|What went wrong|^e: |error:' "$RUNNER_TEMP/build.log" | grep -v '^--$' | head -30 | sed 's/^/::error::/'
             echo "::error title=Build failed::the APK could not be built"; exit 1
           fi
           grep -E 'Built ' "$RUNNER_TEMP/build.log" || true
