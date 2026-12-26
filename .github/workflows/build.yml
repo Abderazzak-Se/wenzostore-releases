@@ -215,12 +215,12 @@ jobs:
       - name: Publish the APK for the in-app update
         run: |
           N=${{ steps.ver.outputs.n }}
-          APK="$RUNNER_TEMP/WenzoStore-v$N.apk"
+          APK="$RUNNER_TEMP/WenzoRestaurant-v$N.apk"
           cp src/build/app/outputs/flutter-apk/app-release.apk "$APK"
           git -C src log -1 --pretty=%s > "$RUNNER_TEMP/notes.txt"
           gh release create "v$N" "$APK#src:$SHA cert:${{ steps.cert.outputs.cert }}" --repo "$GITHUB_REPOSITORY" \
-            --title "WenzoStore 1.0.$N" --notes-file "$RUNNER_TEMP/notes.txt" --latest
-          echo "::notice title=Published::WenzoStore 1.0.$N"
+            --title "WenzoRestaurant 1.0.$N" --notes-file "$RUNNER_TEMP/notes.txt" --latest
+          echo "::notice title=Published::WenzoRestaurant 1.0.$N"
 
       # when the code itself fails (check, tests or build), don't try the same code again every
       # 10 minutes; the next push, or Run workflow with force=yes, tries again
